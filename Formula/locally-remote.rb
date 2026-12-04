@@ -1,9 +1,9 @@
 class LocallyRemote < Formula
   desc "Headless Tailscale bridge for Xcode, CoreDevice, and SweetPad wireless builds"
   homepage "https://github.com/Nailington/Locally-Remote"
-  url "https://github.com/Nailington/Locally-Remote/releases/download/v0.2.1/locally-remote-0.2.1-macos-universal.tar.gz"
-  version "0.2.1"
-  sha256 "dd53a4d1adb85ca357d77a801ad93682fcd95d9f630fadd9bcdb9f48e64cdb7d"
+  url "https://github.com/Nailington/Locally-Remote/releases/download/v0.2.2/locally-remote-0.2.2-macos-universal.tar.gz"
+  version "0.2.2"
+  sha256 "6696ec4c8e2c35b2a7ca90ba62b19ac4054134684bac2e4abbb7bbe488a83f5d"
   license "MIT"
 
   depends_on :macos

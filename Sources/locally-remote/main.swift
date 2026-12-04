@@ -337,7 +337,8 @@ private func runStatus(_ args: ParsedArgs, store: ConfigStore) -> Int32 {
                 print("    Detail:     \(dev.detail)")
                 print("    Tailscale:  \(dev.tailscaleIP) (online=\(dev.tailscaleOnline))")
                 if let addr = dev.proxyBindAddress, let iface = dev.proxyInterface {
-                    print("    Proxy:      [\(addr)%\(iface)] (\(dev.boundPortCount) ports bound) -> \(dev.tailscaleIP):\(dev.remotePort)")
+                    let port = dev.localControlPort ?? dev.remotePort
+                    print("    Proxy:      [\(addr)%\(iface)]:\(port) (\(dev.boundPortCount) ports bound) -> \(dev.tailscaleIP):\(dev.remotePort)")
                     if let host = dev.bonjourHost { print("    Bonjour:    \(host)") }
                     print("    Traffic:    \(dev.activeConnections) active conn(s), total=\(dev.totalConnectionsHandled), relayed=\(formatBytes(dev.totalBytesRelayed))")
                     if !dev.activeTunnelPorts.isEmpty {

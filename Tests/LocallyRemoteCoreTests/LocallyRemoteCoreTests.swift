@@ -312,10 +312,11 @@ struct LocallyRemoteCoreTests {
         #expect(FileManager.default.fileExists(atPath: fishResult.path))
     }
 
-    @Test("PortRelayServer forwards bidirectional TCP bytes on fe80::1%lo0 to upstream")
-    func liveTCPRelayLoopbackTest() throws {
-        // Keep the test listeners outside the LaunchAgent's default relay range.
-        let echoPort: UInt16 = 39876
+    @Test("PortRelayServer forwards the loopback control connection even when its normal port is occupied",
+          arguments: [false, true])
+    func liveTCPRelayLoopbackTest(controlPortOccupied: Bool) throws {
+        // Keep the two cases disjoint and outside the LaunchAgent's default relay range.
+        let echoPort: UInt16 = controlPortOccupied ? 39920 : 39876
         let serverFD = socket(AF_INET, SOCK_STREAM, 0)
         try #require(serverFD >= 0)
         defer { close(serverFD) }
@@ -350,27 +351,46 @@ struct LocallyRemoteCoreTests {
         }
 
         let endpoint = try #require(NetworkHelpers.resolveBindEndpoint(mode: .lo0))
+        var controlAddress = sockaddr_in6()
+        controlAddress.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        controlAddress.sin6_family = sa_family_t(AF_INET6)
+        controlAddress.sin6_port = echoPort.bigEndian
+        controlAddress.sin6_scope_id = endpoint.interfaceIndex
+        inet_pton(AF_INET6, endpoint.address, &controlAddress.sin6_addr)
+
+        let occupiedFD = controlPortOccupied ? socket(AF_INET6, SOCK_STREAM, 0) : -1
+        defer { if occupiedFD >= 0 { close(occupiedFD) } }
+        if controlPortOccupied {
+            try #require(occupiedFD >= 0)
+            let conflictBind = withUnsafePointer(to: &controlAddress) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(occupiedFD, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            try #require(conflictBind == 0)
+            try #require(listen(occupiedFD, 1) == 0)
+        }
         let relay = PortRelayServer(
             bindEndpoint: endpoint,
             remoteHost: "127.0.0.1",
             controlPort: echoPort,
             portRange: (echoPort - 2)...(echoPort + 2)
         )
-        try relay.start()
+        let localControlPort = try relay.start()
         defer { relay.stop() }
 
+        try #require((localControlPort != echoPort) == controlPortOccupied)
+        #expect(try relay.start() == localControlPort)
         #expect(relay.stats().boundPortCount == 5)
 
         let clientFD = socket(AF_INET6, SOCK_STREAM, 0)
         try #require(clientFD >= 0)
         defer { close(clientFD) }
 
-        var caddr = sockaddr_in6()
-        caddr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-        caddr.sin6_family = sa_family_t(AF_INET6)
-        caddr.sin6_port = echoPort.bigEndian
-        caddr.sin6_scope_id = endpoint.interfaceIndex
-        inet_pton(AF_INET6, endpoint.address, &caddr.sin6_addr)
+        var receiveTimeout = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size))
+        var caddr = controlAddress
+        caddr.sin6_port = localControlPort.bigEndian
 
         // Use a source port outside both relay ranges when the daemon is already running.
         var sourceAddress = caddr

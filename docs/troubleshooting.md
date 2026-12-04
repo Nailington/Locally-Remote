@@ -22,7 +22,9 @@ After a failed `wake`, check the Mac's log for the Bonjour identity match and th
 /usr/bin/log show --last 2m --info --predicate 'process == "remotepairingd" AND (eventMessage CONTAINS "Resolved bonjour advert" OR eventMessage CONTAINS "CUNetLinkManager reported the device as unavailable using ARP")'
 ```
 
-In the observed IPv6 loopback failure, `remotepairingd` recognized the paired identity and connected to the control socket, then invalidated the control connection after the ARP reachability error. This happened before virtual interface setup. The `loopback4` test on the same setup also left the tunnel unavailable, with zero connections forwarded. A local-only workaround remains unverified.
+In the observed IPv6 loopback failure, `remotepairingd` recognized the paired identity, then invalidated the control connection after the ARP reachability error. This happened before virtual interface setup. The `loopback4` test on the same setup also left the tunnel unavailable, with zero connections forwarded.
+
+On the affected Mac, `rapportd` owned wildcard TCP port `49152` on IPv4 and IPv6. The Bonjour record resolved to `fe80::1%lo0`, and a TCP connection to the advertised port reached that wildcard listener without entering the relay. The relay now reserves a separate loopback control port when the preferred port is occupied. `status --json` shows the advertised `localControlPort` and the phone's `remotePort`.
 
 Compare `totalConnectionsHandled` in `status --json` before and after one `wake` attempt. This counter advances when a connection opens to the upstream peer. Verbose daemon logs show when a local control or tunnel connection arrives and whether its upstream connection succeeds.
 

@@ -26,6 +26,7 @@ public enum PortRelayError: Error, LocalizedError {
 /// Multi-port TCP relay built on `kqueue`.
 /// Binds every port in `portRange` on `bindEndpoint` (default `fe80::1%lo0`, `49152...65499`)
 /// and forwards accepted connections on port `P` to `remoteHost:P` over Tailscale.
+/// If the control port is occupied on loopback, advertises a separate local control listener.
 ///
 /// Binding `fe80::1%lo0` leaves `127.0.0.1` and `::1` untouched, and stopping at `65499` leaves
 /// `65500...65535` open for `remotepairingd` client source ports while covering iOS ephemeral tunnel ports.
@@ -42,6 +43,7 @@ public final class PortRelayServer: @unchecked Sendable {
     private var running = false
     private var kqFD: Int32 = -1
     private var wakePipe: [Int32] = [-1, -1]
+    private var localControlPort: UInt16?
     private var listenFDToPort: [Int32: UInt16] = [:]
     private var activeByPort: [UInt16: Int] = [:]
     private var activeClientFDs: Set<Int32> = []
@@ -68,7 +70,7 @@ public final class PortRelayServer: @unchecked Sendable {
         defer { lock.unlock() }
         let totalActive = activeByPort.values.reduce(0, +)
         let tunnelPorts = activeByPort
-            .filter { $0.key != controlPort && $0.value > 0 }
+            .filter { $0.key != localControlPort && $0.value > 0 }
             .map(\.key)
             .sorted()
         return RelayStats(
@@ -80,13 +82,11 @@ public final class PortRelayServer: @unchecked Sendable {
         )
     }
 
-    public func start() throws {
+    @discardableResult
+    public func start() throws -> UInt16 {
         lock.lock()
-        if running {
-            lock.unlock()
-            return
-        }
-        lock.unlock()
+        defer { lock.unlock() }
+        if let localControlPort { return localControlPort }
 
         // Ensure process FD limit can hold the entire ephemeral port pool + active relays.
         let desiredLimit = UInt64(portRange.count) + 4096
@@ -95,6 +95,32 @@ public final class PortRelayServer: @unchecked Sendable {
         let kq = kqueue()
         guard kq >= 0 else {
             throw PortRelayError.kqueueFailed(errno)
+        }
+
+        let control: (fd: Int32, port: UInt16)
+        if let fd = Self.createListeningSocket(endpoint: bindEndpoint, port: controlPort) {
+            control = (fd, controlPort)
+        } else {
+            let bindError = errno
+            guard bindError == EADDRINUSE, bindEndpoint.interfaceName == "lo0",
+                  let alternate = bindAlternateControlPort() else {
+                close(kq)
+                throw PortRelayError.noPortsBound(
+                    "control listener \(bindEndpoint.address)%\(bindEndpoint.interfaceName):\(controlPort) failed with errno \(bindError)"
+                )
+            }
+            control = alternate
+        }
+
+        var controlEvent = KEvent(
+            ident: UInt(control.fd), filter: Int16(EVFILT_READ), flags: UInt16(EV_ADD | EV_ENABLE),
+            fflags: 0, data: 0, udata: nil
+        )
+        guard kevent(kq, &controlEvent, 1, nil, 0, nil) == 0 else {
+            let registrationError = errno
+            close(control.fd)
+            close(kq)
+            throw PortRelayError.kqueueFailed(registrationError)
         }
 
         var pipeFDs: [Int32] = [-1, -1]
@@ -110,19 +136,13 @@ public final class PortRelayServer: @unchecked Sendable {
             _ = kevent(kq, &wakeEv, 1, nil, 0, nil)
         }
 
-        var boundMap: [Int32: UInt16] = [:]
-        boundMap.reserveCapacity(portRange.count)
+        var boundMap: [Int32: UInt16] = [control.fd: control.port]
+        boundMap.reserveCapacity(portRange.count + 1)
 
         var batchEvents: [KEvent] = []
         batchEvents.reserveCapacity(256)
 
-        // Ensure controlPort is always included even if outside portRange
-        var portsToBind: [UInt16] = Array(portRange)
-        if !portRange.contains(controlPort) {
-            portsToBind.insert(controlPort, at: 0)
-        }
-
-        for port in portsToBind {
+        for port in portRange where port != controlPort {
             guard let fd = Self.createListeningSocket(endpoint: bindEndpoint, port: port) else {
                 continue
             }
@@ -149,28 +169,29 @@ public final class PortRelayServer: @unchecked Sendable {
             }
         }
 
-        guard !boundMap.isEmpty else {
-            close(kq)
-            if pipeFDs[0] >= 0 { close(pipeFDs[0]) }
-            if pipeFDs[1] >= 0 { close(pipeFDs[1]) }
-            throw PortRelayError.noPortsBound("bind failed on \(bindEndpoint.address) (\(bindEndpoint.interfaceName))")
-        }
-
-        lock.lock()
         self.kqFD = kq
         self.wakePipe = pipeFDs
+        self.localControlPort = control.port
         self.listenFDToPort = boundMap
         self.running = true
-        lock.unlock()
 
         let thread = Thread { [weak self] in
             self?.acceptLoop()
         }
         thread.name = "LocallyRemote.PortRelay.\(remoteHost)"
-        lock.lock()
         self.acceptThread = thread
-        lock.unlock()
         thread.start()
+        return control.port
+    }
+
+    private func bindAlternateControlPort() -> (fd: Int32, port: UInt16)? {
+        // Use ports below the default iOS tunnel range and skip any custom tunnel ports.
+        for port in (UInt16(49088)...UInt16(49151)).reversed() where !portRange.contains(port) {
+            if let fd = Self.createListeningSocket(endpoint: bindEndpoint, port: port) {
+                return (fd, port)
+            }
+        }
+        return nil
     }
 
     public func stop() {
@@ -187,6 +208,7 @@ public final class PortRelayServer: @unchecked Sendable {
         kqFD = -1
         let fdsToClose = Array(listenFDToPort.keys)
         listenFDToPort.removeAll()
+        localControlPort = nil
         let clientsToClose = Array(activeClientFDs)
         activeClientFDs.removeAll()
         activeByPort.removeAll()
@@ -240,6 +262,7 @@ public final class PortRelayServer: @unchecked Sendable {
                 }
                 lock.lock()
                 let port = listenFDToPort[fd]
+                let isControl = port == localControlPort
                 lock.unlock()
                 guard let port else { continue }
 
@@ -255,21 +278,22 @@ public final class PortRelayServer: @unchecked Sendable {
                     setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
 
                     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                        self?.handleClient(clientFD: clientFD, port: port)
+                        self?.handleClient(clientFD: clientFD, port: port, isControl: isControl)
                     }
                 }
             }
         }
     }
 
-    private func handleClient(clientFD: Int32, port: UInt16) {
-        let role = port == controlPort ? "control" : "tunnel"
+    private func handleClient(clientFD: Int32, port: UInt16, isControl: Bool) {
+        let role = isControl ? "control" : "tunnel"
+        let upstreamPort = isControl ? controlPort : port
         if verbose {
             fputs("[relay] accepted local \(role) connection on port \(port)\n", stderr)
         }
-        guard let upstreamFD = Self.connectUpstream(host: remoteHost, port: port, timeoutSeconds: 5.0) else {
+        guard let upstreamFD = Self.connectUpstream(host: remoteHost, port: upstreamPort, timeoutSeconds: 5.0) else {
             if verbose {
-                fputs("[relay] failed to connect \(role) port \(port) upstream to \(remoteHost):\(port)\n", stderr)
+                fputs("[relay] failed to connect \(role) port \(port) upstream to \(remoteHost):\(upstreamPort)\n", stderr)
             }
             close(clientFD)
             return
@@ -289,7 +313,7 @@ public final class PortRelayServer: @unchecked Sendable {
         lock.unlock()
 
         if verbose {
-            fputs("[relay] connected \(role) port \(port) -> \(remoteHost):\(port)\n", stderr)
+            fputs("[relay] connected \(role) port \(port) -> \(remoteHost):\(upstreamPort)\n", stderr)
         }
 
         let group = DispatchGroup()
@@ -410,7 +434,9 @@ public final class PortRelayServer: @unchecked Sendable {
         }
 
         guard bindResult == 0, listen(fd, 16) == 0 else {
+            let bindError = errno
             close(fd)
+            errno = bindError
             return nil
         }
         return fd

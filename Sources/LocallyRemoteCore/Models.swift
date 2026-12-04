@@ -211,6 +211,7 @@ public struct DeviceBridgeStatus: Codable, Equatable, Sendable {
     public var proxyBindAddress: String?
     public var proxyInterface: String?
     public var bonjourHost: String?
+    public var localControlPort: UInt16? = nil
     public var boundPortCount: Int
     public var activeConnections: Int
     public var activeTunnelPorts: [UInt16]

@@ -31,6 +31,8 @@ Flags:
 
 Reports config path, LaunchAgent status, whether the daemon PID is alive, and live per-device bridge metrics from `state.json`.
 
+For a bridged device, `localControlPort` is the port announced in Bonjour and `remotePort` is the iPhone's control port.
+
 Flags:
 
 - `--json`: emit `StatusPayload` JSON.
@@ -160,6 +162,7 @@ All state lives under `~/.config/locally-remote/` (mode `0700`):
       "detail": "Bridged over Tailscale via fe80::1%lo0 -> 100.64.0.20:49152",
       "lanPresent": false,
       "lastUpdated": "2026-01-01T00:01:00Z",
+      "localControlPort": 49151,
       "name": "Test iPhone",
       "phase": "bridged",
       "proxyBindAddress": "fe80::1",

@@ -24,21 +24,22 @@ private final class ActiveDeviceBridge {
         self.bindEndpoint = bindEndpoint
         self.bonjourHost = NetworkHelpers.makeProxyHostname(udid: device.udid)
 
-        self.relay = PortRelayServer(
+        let relay = PortRelayServer(
             bindEndpoint: bindEndpoint,
             remoteHost: remoteIP,
             controlPort: remotePort,
             portRange: portRange,
             verbose: verbose
         )
+        let localControlPort = try relay.start()
+        self.relay = relay
         self.advertiser = BonjourAdvertiser(
             hostname: self.bonjourHost,
             bindEndpoint: bindEndpoint,
             record: device.bonjourRecord,
-            advertisedPort: remotePort
+            advertisedPort: localControlPort
         )
 
-        try self.relay.start()
         do {
             try self.advertiser.start()
         } catch {
@@ -431,6 +432,7 @@ public final class BridgeController: @unchecked Sendable {
                     proxyBindAddress: bindEndpoint.address,
                     proxyInterface: bindEndpoint.interfaceName,
                     bonjourHost: bridge.bonjourHost,
+                    localControlPort: bridge.advertiser.advertisedPort,
                     boundPortCount: stats.boundPortCount,
                     activeConnections: stats.activeConnections,
                     activeTunnelPorts: stats.activeTunnelPorts,

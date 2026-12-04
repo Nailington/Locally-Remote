@@ -55,6 +55,8 @@ Because the `createListener` response is encrypted inside the Pair-Verify contro
 
 Both the control channel (`49152`) and the dynamic TLS-PSK tunnel port (`53xxx` or any port in `49152-65499`) flow through the same relay with no packet inspection and no decryption.
 
+If another process already owns the preferred control port on loopback, the relay binds a local port below the default tunnel range and advertises that port in Bonjour. That listener forwards to the phone's original control port. Dynamic tunnel listeners continue to forward each port to the same port on the phone.
+
 ## Bind Modes
 
 `locally-remote` supports three local bind strategies via `--bind`:

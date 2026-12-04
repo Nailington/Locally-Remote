@@ -12,6 +12,20 @@ Fix: connect the iPhone to any Wi-Fi network (remote Wi-Fi, office, hotel, or an
 
 This means the Bonjour proxy and TCP control channel are working. Unlock the iPhone and retry `locally-remote wake` or `sweetpad run`.
 
+## CoreDevice Invalidates the `lo0` Control Connection
+
+On macOS 15.7.1, `status` can show `bridged` and `wake --json` can show `tcpReachable: true` while `tunnelState` stays `unavailable`. `bridged` means the daemon started local listeners and requested Bonjour registration. `tcpReachable` reports a direct probe to the iPhone over Tailscale. `ready` reports whether CoreDevice established the tunnel.
+
+After a failed `wake`, check the Mac's log for the Bonjour identity match and the control-channel reachability error:
+
+```bash
+/usr/bin/log show --last 2m --info --predicate 'process == "remotepairingd" AND (eventMessage CONTAINS "Resolved bonjour advert" OR eventMessage CONTAINS "CUNetLinkManager reported the device as unavailable using ARP")'
+```
+
+In the observed IPv6 loopback failure, `remotepairingd` recognized the paired identity and connected to the control socket, then invalidated the control connection after the ARP reachability error. This happened before virtual interface setup. The `loopback4` test on the same setup also left the tunnel unavailable, with zero connections forwarded. A local-only workaround remains unverified.
+
+Compare `totalConnectionsHandled` in `status --json` before and after one `wake` attempt. This counter advances when a connection opens to the upstream peer. Verbose daemon logs show when a local control or tunnel connection arrives and whether its upstream connection succeeds.
+
 ## `remotepairingd` Rejects `lo0` When Creating the Virtual Interface
 
 If `remotepairingd` connects to `[fe80::1%lo0]:49152` and opens the tunnel port, but fails during virtual interface setup, inspect the unified log on the Mac:

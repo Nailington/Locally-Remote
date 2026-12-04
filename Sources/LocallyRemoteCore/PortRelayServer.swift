@@ -263,9 +263,13 @@ public final class PortRelayServer: @unchecked Sendable {
     }
 
     private func handleClient(clientFD: Int32, port: UInt16) {
+        let role = port == controlPort ? "control" : "tunnel"
+        if verbose {
+            fputs("[relay] accepted local \(role) connection on port \(port)\n", stderr)
+        }
         guard let upstreamFD = Self.connectUpstream(host: remoteHost, port: port, timeoutSeconds: 5.0) else {
             if verbose {
-                fputs("[relay] failed to connect upstream \(remoteHost):\(port)\n", stderr)
+                fputs("[relay] failed to connect \(role) port \(port) upstream to \(remoteHost):\(port)\n", stderr)
             }
             close(clientFD)
             return
@@ -285,7 +289,6 @@ public final class PortRelayServer: @unchecked Sendable {
         lock.unlock()
 
         if verbose {
-            let role = (port == controlPort) ? "control" : "tunnel"
             fputs("[relay] connected \(role) port \(port) -> \(remoteHost):\(port)\n", stderr)
         }
 

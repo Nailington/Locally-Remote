@@ -51,7 +51,7 @@ Flags:
 
 - `--device <udid>`: target device UDID (defaults to the first saved device).
 - `--timeout <sec>`: timeout passed to `devicectl` (default `15`).
-- `--json`: emit `WakePayload` JSON (`udid`, `ready`, `locked`, `tailscaleIP`, `tcpReachable`, `output`).
+- `--json`: emit `WakePayload` JSON (`udid`, `ready`, `locked`, `tunnelState`, `tailscaleIP`, `tcpReachable`, `output`, and `diagnostic` when the active loopback relay is reachable but CoreDevice cannot establish the tunnel).
 
 Exit code is `0` only when `ready` is `true`; otherwise `1`.
 
@@ -67,13 +67,13 @@ Exit code is `0` when all checks pass, `1` if any check fails.
 
 ### `locally-remote install-agent`
 
-Writes `~/Library/LaunchAgents/dev.hammerpot.locally-remote.plist` with `SoftResourceLimits.NumberOfFiles = 24576`, unloads any prior instance, and loads it via `launchctl bootstrap gui/<uid>`.
+Validates the executable, writes `~/Library/LaunchAgents/dev.hammerpot.locally-remote.plist` with `SoftResourceLimits.NumberOfFiles = 24576`, unloads any prior instance, and checks that the new process starts after `launchctl bootstrap gui/<uid>`.
 
 Flags:
 
 - `--bind <lo0|lan|loopback4>`: bind mode passed to the daemon (default `lo0`).
 - `--force-bridge`: include `--force-bridge` in the LaunchAgent arguments.
-- `--bin <path>`: binary path to execute (defaults to `CommandLine.arguments[0]`).
+- `--bin <path>`: executable path to use (defaults to the running `locally-remote` binary).
 
 ### `locally-remote uninstall-agent`
 

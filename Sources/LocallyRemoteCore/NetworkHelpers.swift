@@ -20,23 +20,36 @@ public enum NetworkHelpers {
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
+        let stdout = stdoutPipe.fileHandleForReading
+        let stderr = stderrPipe.fileHandleForReading
+        defer {
+            try? stdout.close()
+            try? stderr.close()
+            // Process closes its pipe writers after launch. Also close them if launch fails.
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
+        }
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
         try process.run()
 
-        let deadline = DispatchTime.now() + timeout
-        let group = DispatchGroup()
-        group.enter()
-        process.terminationHandler = { _ in group.leave() }
-
-        if group.wait(timeout: deadline) == .timedOut {
+        if finished.wait(timeout: .now() + timeout) == .timedOut {
             process.terminate()
-            _ = group.wait(timeout: .now() + 2)
+            if finished.wait(timeout: .now() + 2) == .timedOut {
+                if process.isRunning {
+                    _ = kill(process.processIdentifier, SIGKILL)
+                }
+                guard finished.wait(timeout: .now() + 2) == .success else {
+                    throw POSIXError(.ETIMEDOUT)
+                }
+            }
         }
 
-        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        let outData = stdout.readDataToEndOfFile()
+        let errData = stderr.readDataToEndOfFile()
         return ProcessResult(
             exitCode: process.terminationStatus,
             stdout: String(data: outData, encoding: .utf8) ?? "",

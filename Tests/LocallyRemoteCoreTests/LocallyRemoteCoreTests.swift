@@ -3,7 +3,8 @@ import Darwin
 import Testing
 @testable import LocallyRemoteCore
 
-@Suite("LocallyRemoteCore Tests")
+// The subprocess regression examines process-wide descriptors, including the relay's wake pipe.
+@Suite("LocallyRemoteCore Tests", .serialized)
 struct LocallyRemoteCoreTests {
 
     @Test("Version string follows semantic versioning")
@@ -11,6 +12,53 @@ struct LocallyRemoteCoreTests {
         let parts = LocallyRemoteVersion.current.split(separator: ".")
         #expect(parts.count == 3)
         #expect(parts.allSatisfy { Int($0) != nil })
+    }
+
+    @Test("Subprocesses close their output pipes on exit, launch failure, and timeout")
+    func subprocessClosesOutputPipes() throws {
+        func openPipeDescriptors() throws -> Int {
+            try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").compactMap(Int32.init).filter { fd in
+                var info = stat()
+                return fstat(fd, &info) == 0 && info.st_mode & S_IFMT == S_IFIFO
+            }.count
+        }
+
+        let baseline = try openPipeDescriptors()
+        for _ in 0..<20 {
+            let result = try NetworkHelpers.runProcess(executable: "/usr/bin/true", arguments: [])
+            try #require(result.exitCode == 0)
+        }
+        let afterSuccess = try openPipeDescriptors()
+        #expect(afterSuccess == baseline)
+
+        let failure = try NetworkHelpers.runProcess(
+            executable: "/bin/sh",
+            arguments: ["-c", "printf stdout; printf stderr >&2; exit 7"]
+        )
+        #expect(failure.exitCode == 7)
+        #expect(failure.stdout == "stdout")
+        #expect(failure.stderr == "stderr")
+        #expect(throws: (any Error).self) {
+            try NetworkHelpers.runProcess(executable: "/dev/null/missing-executable", arguments: [])
+        }
+        let afterFailure = try openPipeDescriptors()
+        #expect(afterFailure == baseline)
+
+        let timedOut = try NetworkHelpers.runProcess(
+            executable: "/bin/sleep", arguments: ["10"], timeout: 0.1
+        )
+        #expect(timedOut.exitCode == SIGTERM)
+        let afterTimeout = try openPipeDescriptors()
+        #expect(afterTimeout == baseline)
+
+        let ignoredTermination = try NetworkHelpers.runProcess(
+            executable: "/bin/sh",
+            arguments: ["-c", "trap '' TERM; exec /bin/sleep 10"],
+            timeout: 0.25
+        )
+        #expect(ignoredTermination.exitCode == SIGKILL)
+        let afterForcedTermination = try openPipeDescriptors()
+        #expect(afterForcedTermination == baseline)
     }
 
     @Test("TXT record encodes and decodes RFC 6763 wire format")
@@ -207,6 +255,20 @@ struct LocallyRemoteCoreTests {
         #expect(!xml.contains("--force-bridge"))
     }
 
+    @Test("LaunchAgent resolves and validates its executable before installation")
+    func launchAgentExecutablePath() throws {
+        let path = try LaunchAgentManager.validatedExecutablePath(nil)
+        #expect(path.hasPrefix("/"))
+        #expect(FileManager.default.isExecutableFile(atPath: path))
+        #expect(try LaunchAgentManager.validatedExecutablePath("/usr/bin/true") == "/usr/bin/true")
+
+        for invalid in ["/usr/bin", "/dev/null", "/dev/null/missing-executable"] {
+            #expect(throws: (any Error).self) {
+                try LaunchAgentManager.validatedExecutablePath(invalid)
+            }
+        }
+    }
+
     @Test("Shell completions generate valid zsh, bash, and fish scripts")
     func shellCompletionsGenerate() {
         let zsh = ShellCompletions.generate(for: .zsh)
@@ -252,9 +314,10 @@ struct LocallyRemoteCoreTests {
 
     @Test("PortRelayServer forwards bidirectional TCP bytes on fe80::1%lo0 to upstream")
     func liveTCPRelayLoopbackTest() throws {
-        let echoPort: UInt16 = 59876
+        // Keep the test listeners outside the LaunchAgent's default relay range.
+        let echoPort: UInt16 = 39876
         let serverFD = socket(AF_INET, SOCK_STREAM, 0)
-        #expect(serverFD >= 0)
+        try #require(serverFD >= 0)
         defer { close(serverFD) }
 
         var yes: Int32 = 1
@@ -269,8 +332,8 @@ struct LocallyRemoteCoreTests {
                 bind(serverFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        #expect(bindRC == 0)
-        #expect(listen(serverFD, 4) == 0)
+        try #require(bindRC == 0, "echo server bind errno \(errno)")
+        try #require(listen(serverFD, 4) == 0)
 
         let echoDone = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
@@ -299,7 +362,7 @@ struct LocallyRemoteCoreTests {
         #expect(relay.stats().boundPortCount == 5)
 
         let clientFD = socket(AF_INET6, SOCK_STREAM, 0)
-        #expect(clientFD >= 0)
+        try #require(clientFD >= 0)
         defer { close(clientFD) }
 
         var caddr = sockaddr_in6()
@@ -308,20 +371,31 @@ struct LocallyRemoteCoreTests {
         caddr.sin6_port = echoPort.bigEndian
         caddr.sin6_scope_id = endpoint.interfaceIndex
         inet_pton(AF_INET6, endpoint.address, &caddr.sin6_addr)
+
+        // Use a source port outside both relay ranges when the daemon is already running.
+        var sourceAddress = caddr
+        sourceAddress.sin6_port = (echoPort + 3).bigEndian
+        let sourceBindRC = withUnsafePointer(to: &sourceAddress) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(clientFD, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        try #require(sourceBindRC == 0, "relay client bind errno \(errno)")
+
         let connRC = withUnsafePointer(to: &caddr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 connect(clientFD, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
             }
         }
-        #expect(connRC == 0)
+        try #require(connRC == 0, "relay client connect errno \(errno)")
 
         let payload = Array("hello-coredevice-tunnel".utf8)
         let written = payload.withUnsafeBytes { write(clientFD, $0.baseAddress!, payload.count) }
-        #expect(written == payload.count)
+        try #require(written == payload.count)
 
         var reply = [UInt8](repeating: 0, count: 64)
         let readCount = read(clientFD, &reply, reply.count)
-        #expect(readCount == payload.count)
+        try #require(readCount == payload.count)
         #expect(String(bytes: reply.prefix(readCount), encoding: .utf8) == "hello-coredevice-tunnel")
 
         _ = echoDone.wait(timeout: .now() + 2)

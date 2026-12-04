@@ -338,6 +338,7 @@ private func runStatus(_ args: ParsedArgs, store: ConfigStore) -> Int32 {
                 print("    Tailscale:  \(dev.tailscaleIP) (online=\(dev.tailscaleOnline))")
                 if let addr = dev.proxyBindAddress, let iface = dev.proxyInterface {
                     print("    Proxy:      [\(addr)%\(iface)] (\(dev.boundPortCount) ports bound) -> \(dev.tailscaleIP):\(dev.remotePort)")
+                    if let host = dev.bonjourHost { print("    Bonjour:    \(host)") }
                     print("    Traffic:    \(dev.activeConnections) active conn(s), total=\(dev.totalConnectionsHandled), relayed=\(formatBytes(dev.totalBytesRelayed))")
                     if !dev.activeTunnelPorts.isEmpty {
                         print("    Tunnels:    ports \(dev.activeTunnelPorts.map(String.init).joined(separator: ", "))")
@@ -397,6 +398,7 @@ private struct WakePayload: Codable {
     let tailscaleIP: String?
     let tcpReachable: Bool
     let output: String
+    let diagnostic: String?
 }
 
 private func runWake(_ args: ParsedArgs, store: ConfigStore) -> Int32 {
@@ -424,6 +426,18 @@ private func runWake(_ args: ParsedArgs, store: ConfigStore) -> Int32 {
 
     do {
         let probe = try DeviceCtlClient().probeDevice(identifier: targetUDID, timeoutSeconds: timeout)
+        let diagnostic: String?
+        if tcpReachable, !probe.ready, !probe.locked,
+           let state = store.loadRuntimeState(), NetworkHelpers.isProcessAlive(state.pid),
+           let relay = state.devices.first(where: {
+               $0.udid.caseInsensitiveCompare(targetUDID) == .orderedSame &&
+                   $0.phase == .bridged && $0.proxyInterface == "lo0"
+           }) {
+            diagnostic = "The lo0 relay has \(relay.boundPortCount) listeners and has opened \(relay.totalConnectionsHandled) upstream connections. " +
+                "Check recent remotepairingd logs for 'CUNetLinkManager reported the device as unavailable using ARP' to see whether macOS invalidated the control connection."
+        } else {
+            diagnostic = nil
+        }
         let payload = WakePayload(
             udid: targetUDID,
             ready: probe.ready,
@@ -431,7 +445,8 @@ private func runWake(_ args: ParsedArgs, store: ConfigStore) -> Int32 {
             tunnelState: probe.tunnelState,
             tailscaleIP: tsIP,
             tcpReachable: tcpReachable,
-            output: probe.output
+            output: probe.output,
+            diagnostic: diagnostic
         )
         if args.wantsJSON {
             printJSON(payload)
@@ -446,6 +461,9 @@ private func runWake(_ args: ParsedArgs, store: ConfigStore) -> Int32 {
             }
             if !probe.output.isEmpty {
                 print(probe.output)
+            }
+            if let diagnostic {
+                print(diagnostic)
             }
         }
         return probe.ready ? 0 : 1
@@ -559,11 +577,10 @@ private func runInstallAgent(_ args: ParsedArgs, store: ConfigStore) -> Int32 {
         return 2
     }
     let forceBridge = args.flags.contains("--force-bridge")
-    let binPath = args.options["--bin"] ?? URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
 
     do {
-        try LaunchAgentManager.install(
-            executablePath: binPath,
+        let binPath = try LaunchAgentManager.install(
+            executablePath: args.options["--bin"],
             bindMode: bindMode,
             forceBridge: forceBridge,
             store: store
